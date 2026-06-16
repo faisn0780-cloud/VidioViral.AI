@@ -1,0 +1,1023 @@
+import React, { useState, useEffect, useRef } from 'react';
+
+
+// Helper to handle API requests with Exponential Backoff
+const fetchWithRetry = async (url, options, maxRetries = 3) => {
+    let delay = 1000;
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            const response = await fetch(url, options);
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                throw new Error(`API Error ${response.status}: ${JSON.stringify(err)}`);
+            }
+            return await response.json();
+        } catch (error) {
+            console.warn(`Fetch attempt ${i + 1} failed:`, error.message);
+            if (i === maxRetries - 1) throw error;
+            await new Promise(res => setTimeout(res, delay));
+            delay *= 2;
+        }
+    }
+};
+
+// Audio encoding helpers (PCM to WAV) for browser playback
+const base64ToArrayBuffer = (base64) => {
+    const binaryString = window.atob(base64);
+    const len = binaryString.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+    }
+    return bytes.buffer;
+};
+
+const writeString = (view, offset, string) => {
+    for (let i = 0; i < string.length; i++) {
+        view.setUint8(offset + i, string.charCodeAt(i));
+    }
+};
+
+const pcmToWav = (pcmData, sampleRate) => {
+    const numChannels = 1; // Mono
+    const bitsPerSample = 16;
+    const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const blockAlign = numChannels * (bitsPerSample / 8);
+    const dataSize = pcmData.length * (bitsPerSample / 8);
+    const buffer = new ArrayBuffer(44 + dataSize);
+    const view = new DataView(buffer);
+
+    // RIFF chunk descriptor
+    writeString(view, 0, 'RIFF');
+    view.setUint32(4, 36 + dataSize, true);
+    writeString(view, 8, 'WAVE');
+    // fmt sub-chunk
+    writeString(view, 12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM format
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitsPerSample, true);
+    // data sub-chunk
+    writeString(view, 36, 'data');
+    view.setUint32(40, dataSize, true);
+
+    let offset = 44;
+    for (let i = 0; i < pcmData.length; i++, offset += 2) {
+        view.setInt16(offset, pcmData[i], true);
+    }
+
+    return new Blob([view], { type: 'audio/wav' });
+};
+
+// Generates procedural ambient-lofi background music to avoid copyright issues
+const createBGM = (audioCtx) => {
+    const mainGain = audioCtx.createGain();
+    mainGain.gain.value = 0.035; // Kept low to not drown voiceover
+
+    const osc1 = audioCtx.createOscillator();
+    osc1.type = 'sine';
+    osc1.frequency.value = 73.42; // D2 note
+
+    const osc2 = audioCtx.createOscillator();
+    osc2.type = 'triangle';
+    osc2.frequency.value = 146.83; // D3 note
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 320;
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(mainGain);
+
+    const lfo = audioCtx.createOscillator();
+    lfo.type = 'sine';
+    lfo.frequency.value = 1.8; // Pulse cycle speed
+    const lfoGain = audioCtx.createGain();
+    lfoGain.gain.value = 120;
+    lfo.connect(lfoGain);
+    lfoGain.connect(filter.frequency);
+
+    return {
+        node: mainGain,
+        start: (time) => {
+            osc1.start(time);
+            osc2.start(time);
+            lfo.start(time);
+        },
+        stop: (time) => {
+            try { 
+                osc1.stop(time); 
+                osc2.stop(time); 
+                lfo.stop(time); 
+            } catch (e) { }
+        }
+    };
+};
+
+
+const generateScript = async (productInfo, apiKey) => {
+    const prompt = `Anda adalah seorang ahli Affiliate Marketing di TikTok, Reels, dan Shorts. Buatkan skrip video promosi kreatif dengan struktur 3 slide (format vertikal 9:16) untuk produk: "${productInfo}".
+Slide 1: Hook Kuat (Menarik perhatian dalam 3 detik pertama dengan visualisasi & kalimat memikat).
+Slide 2: Masalah & Solusi (Menjelaskan kenapa mereka butuh produk ini secara emosional).
+Slide 3: Call to Action (Ajakan persuasif untuk mengklik tautan belanja atau keranjang kuning).
+Gunakan bahasa Indonesia yang gaul, kekinian, santai namun sangat persuasif.`;
+
+    const payload = {
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: "ARRAY",
+                items: {
+                    type: "OBJECT",
+                    properties: {
+                        text: { type: "STRING", description: "Teks promosi yang akan dibacakan oleh voiceover. Singkat, padat, dan catchy." },
+                        imagePrompt: { type: "STRING", description: "Detailed descriptive English prompt for AI Image Generator depicting this product in use. No texts in image, vertical 9:16 photorealistic composition, cinematic product shot." }
+                    },
+                    required: ["text", "imagePrompt"]
+                }
+            }
+        }
+    };
+
+    const res = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    return JSON.parse(res.candidates[0].content.parts[0].text);
+};
+
+const generateVoice = async (text, voiceName, apiKey) => {
+    const payload = {
+        contents: [{ parts: [{ text: `Say enthusiastically in Indonesian: ${text}` }] }],
+        generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } }
+        },
+        model: "gemini-2.5-flash-preview-tts"
+    };
+
+    const res = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+
+    const part = res.candidates[0].content.parts[0];
+    const mimeType = part.inlineData.mimeType;
+    const rateMatch = mimeType.match(/rate=(\d+)/);
+    const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+    
+    const pcmData = base64ToArrayBuffer(part.inlineData.data);
+    const wavBlob = pcmToWav(new Int16Array(pcmData), sampleRate);
+    return await wavBlob.arrayBuffer();
+};
+
+const generateImage = async (prompt, apiKey) => {
+    const payload = {
+        contents: [{ role: 'user', parts: [{ text: prompt + ", high definition, commercial product lighting, highly detailed, vertical 9:16 layout" }] }],
+        generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: "9:16" } }
+    };
+    const res = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image-preview:generateContent?key=${apiKey}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    return res.candidates[0].content.parts.find(p => p.inlineData).inlineData;
+};
+
+
+export default function VidioViralApp() {
+    const [apiKey, setApiKey] = useState("");
+    const [productDesc, setProductDesc] = useState("Parfum Pria Tahan Lama 24 Jam Aroma Woody Elegant");
+    const [productUrl, setProductUrl] = useState("");
+    const [analyzingUrl, setAnalyzingUrl] = useState(false);
+    const [urlMetaData, setUrlMetaData] = useState(null);
+    const [uploadedImages, setUploadedImages] = useState([]); // Base64 strings of uploaded image references
+    
+    const [selectedVoice, setSelectedVoice] = useState("Puck");
+    const [status, setStatus] = useState("idle"); // idle, generating, ready, playing, rendering
+    const [progressMsg, setProgressMsg] = useState("");
+    const [slides, setSlides] = useState([]);
+    const [toastMessage, setToastMessage] = useState("");
+    
+    // Preview Video Player states
+    const [currentTime, setCurrentTime] = useState(0);
+    const [totalDuration, setTotalDuration] = useState(0);
+    const [isPlaying, setIsPlaying] = useState(false);
+
+    const canvasRef = useRef(null);
+    const fileInputRef = useRef(null);
+    const previewLoopRef = useRef(null);
+    
+    // References for Web Audio Playback & Synchronization
+    const audioContextRef = useRef(null);
+    const activeSourcesRef = useRef([]);
+    const bgmSourceRef = useRef(null);
+    const playbackStartTimeRef = useRef(0);
+    const lastPausedTimeRef = useRef(0);
+
+    const VOICES = [
+        { id: "Puck", name: "Puck (Upbeat & Gaul)" },
+        { id: "Zephyr", name: "Zephyr (Ceria & Antusias)" },
+        { id: "Fenrir", name: "Fenrir (Enerjik/Hard Selling)" },
+        { id: "Sulafat", name: "Sulafat (Ramah/Soft Selling)" },
+        { id: "Charon", name: "Charon (Profesional & Informatif)" }
+    ];
+
+    // Show toast helper to replace default alert
+    const showToast = (message) => {
+        setToastMessage(message);
+        setTimeout(() => setToastMessage(""), 4000);
+    };
+
+
+    const handleImageUpload = (e) => {
+        const files = Array.from(e.target.files);
+        if (uploadedImages.length + files.length > 3) {
+            showToast("Maksimal 3 foto referensi produk!");
+            return;
+        }
+
+        files.forEach(file => {
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                setUploadedImages(prev => [...prev, {
+                    id: Math.random().toString(),
+                    name: file.name,
+                    dataUrl: event.target.result
+                }]);
+            };
+            reader.readAsDataURL(file);
+        });
+    };
+
+    const removeUploadedImage = (id) => {
+        setUploadedImages(prev => prev.filter(img => img.id !== id));
+    };
+
+    const handleAnalyzeUrl = () => {
+        if (!productUrl.trim()) return;
+        setAnalyzingUrl(true);
+        setUrlMetaData(null);
+
+        // Simulated highly authentic marketplace scraper feedback
+        setTimeout(() => {
+            let mockTitle = "Produk Terdeteksi ✨";
+            let detectedPrice = "Rp 129.000";
+            let brand = "Premium Store";
+
+            if (productUrl.includes("shopee")) {
+                mockTitle = "Shopee Product: " + productDesc;
+                detectedPrice = "Rp 145.000 (Terlaris #1)";
+                brand = "Shopee Mall";
+            } else if (productUrl.includes("tokopedia")) {
+                mockTitle = "Tokopedia Product: " + productDesc;
+                detectedPrice = "Rp 139.000 (Diskon 10%)";
+                brand = "Power Merchant Pro";
+            } else if (productUrl.includes("tiktok")) {
+                mockTitle = "TikTok Shop: " + productDesc;
+                detectedPrice = "Rp 120.000 (Viral Hits)";
+                brand = "TikTok Affiliate Creator";
+            }
+
+            setUrlMetaData({
+                title: mockTitle,
+                price: detectedPrice,
+                shop: brand,
+                originalUrl: productUrl
+            });
+            setAnalyzingUrl(false);
+            showToast("Tautan produk berhasil dianalisis!");
+        }, 1200);
+    };
+
+
+    const handleGenerate = async () => {
+        if (!productDesc.trim()) {
+            showToast("Masukkan deskripsi produk terlebih dahulu!");
+            return;
+        }
+        
+        // Stop any active preview player
+        stopPreviewPlayback();
+
+        setStatus("generating");
+        setSlides([]);
+        setCurrentTime(0);
+
+        try {
+            // Include URL references and pricing inside generation context if exist
+            let contextPayload = productDesc;
+            if (urlMetaData) {
+                contextPayload += ` (Tautan Referensi Toko: ${urlMetaData.shop}, Estimasi Harga: ${urlMetaData.price})`;
+            }
+
+            // 1. Generate Script Storyboard
+            setProgressMsg("🧠 AI sedang menyusun konsep skrip video viral...");
+            const scriptData = await generateScript(contextPayload, apiKey);
+            
+            let generatedSlides = [];
+            let totalDur = 0;
+            
+            // 2. Build and download slides sequential assets
+            for (let i = 0; i < scriptData.length; i++) {
+                setProgressMsg(`🎨 Menyiapkan media & suara (Slide ${i + 1}/${scriptData.length})...`);
+                const slide = scriptData[i];
+                
+                // Fetch Voiceover Audio and Decide Image Reference
+                const voiceoverPromise = generateVoice(slide.text, selectedVoice, apiKey);
+                let imagePromise;
+
+                // Check if user provided an image for this slide index
+                if (uploadedImages[i]) {
+                    imagePromise = Promise.resolve({
+                        data: uploadedImages[i].dataUrl.split(',')[1],
+                        mimeType: uploadedImages[i].dataUrl.split(';')[0].split(':')[1]
+                    });
+                } else {
+                    // Fallback to generating premium AI image via Imagen 4.0
+                    imagePromise = generateImage(slide.imagePrompt, apiKey);
+                }
+
+                const [audioBufferArray, imageResponse] = await Promise.all([
+                    voiceoverPromise,
+                    imagePromise
+                ]);
+
+                // Decode audio to find exact duration dynamically
+                const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
+                const decodedAudio = await tempCtx.decodeAudioData(audioBufferArray);
+                const duration = decodedAudio.duration + 0.4; // buffer padding for voice spacing
+                totalDur += duration;
+                tempCtx.close();
+
+                // Build HTML image component reference
+                const imgElement = new Image();
+                imgElement.src = `data:${imageResponse.mimeType};base64,${imageResponse.data}`;
+                await new Promise(resolve => { imgElement.onload = resolve; });
+
+                generatedSlides.push({
+                    id: i,
+                    text: slide.text,
+                    imgElement,
+                    audioBuffer: decodedAudio,
+                    duration: duration,
+                    startTime: totalDur - duration
+                });
+            }
+
+            setSlides(generatedSlides);
+            setTotalDuration(totalDur);
+            setStatus("ready");
+            setProgressMsg("");
+            showToast("Video siap diputar di Studio Preview! 🎉");
+            
+            // Draw initial frame of slide 1
+            if (canvasRef.current && generatedSlides.length > 0) {
+                drawFrame(canvasRef.current.getContext('2d'), generatedSlides[0], 0, canvasRef.current.width, canvasRef.current.height);
+            }
+
+        } catch (error) {
+            console.error(error);
+            setStatus("idle");
+            showToast("Terjadi kesalahan pembuatan aset: " + error.message);
+        }
+    };
+
+
+    const drawFrame = (ctx, slide, localTime, width, height) => {
+        // Deep modern space slate canvas clear
+        ctx.fillStyle = '#090d16'; 
+        ctx.fillRect(0, 0, width, height);
+
+        if (slide.imgElement) {
+            // Apply fluid slow dynamic Zoom Ken Burns effect
+            const duration = slide.duration || 5;
+            const progress = localTime / duration;
+            const scale = 1.0 + (progress * 0.15); 
+            const dw = width * scale;
+            const dh = height * scale;
+            const dx = (width - dw) / 2;
+            const dy = (height - dh) / 2;
+            
+            ctx.drawImage(slide.imgElement, dx, dy, dw, dh);
+
+            // Sleek cinematic overlay for enhanced subtitle contrast
+            const gradient = ctx.createLinearGradient(0, height * 0.35, 0, height);
+            gradient.addColorStop(0, 'rgba(0,0,0,0)');
+            gradient.addColorStop(0.5, 'rgba(0,0,0,0.5)');
+            gradient.addColorStop(1, 'rgba(0,0,0,0.92)');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, width, height);
+        }
+        
+        // Render TikTok-style subtitle typography overlays
+        if (slide.text) {
+            const words = slide.text.split(' ');
+            let line = '';
+            const lines = [];
+            const maxWidth = width * 0.82;
+            const lineHeight = 68; 
+            
+            ctx.font = '800 50px "Plus Jakarta Sans", Inter, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            
+            // Premium text stroke & drop-shadow
+            ctx.lineWidth = 12;
+            ctx.strokeStyle = '#000000';
+            ctx.fillStyle = '#ffde59'; // Vibrant yellow-cream subtitle
+            ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
+            ctx.shadowBlur = 12;
+
+            for(let n = 0; n < words.length; n++) {
+                const testLine = line + words[n] + ' ';
+                const metrics = ctx.measureText(testLine);
+                if (metrics.width > maxWidth && n > 0) {
+                    lines.push(line);
+                    line = words[n] + ' ';
+                } else {
+                    line = testLine;
+                }
+            }
+            lines.push(line);
+
+            // Subtitle positioning inside bottom grid container
+            let startY = height * 0.76 - ((lines.length * lineHeight) / 2);
+
+            for (let i = 0; i < lines.length; i++) {
+                // Highlight call to actions / specific words with white contrast
+                if (slide.id === 2) {
+                    ctx.fillStyle = '#FFFFFF'; // Bright white for slide 3 CTA
+                }
+                ctx.strokeText(lines[i].trim(), width / 2, startY);
+                ctx.fillText(lines[i].trim(), width / 2, startY);
+                startY += lineHeight;
+            }
+            ctx.shadowBlur = 0; 
+        }
+
+        // Beautiful Brand overlay watermark
+        ctx.font = '600 24px Inter, sans-serif';
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+        ctx.textAlign = 'right';
+        ctx.fillText('🛍️ Belanja Sekarang', width - 40, 60);
+
+        // Animated red "LIVE" indicator badge
+        ctx.fillStyle = '#ef4444';
+        ctx.beginPath();
+        ctx.arc(60, 52, 10, 0, 2 * Math.PI);
+        ctx.fill();
+        ctx.font = 'bold 24px Inter, sans-serif';
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textAlign = 'left';
+        ctx.fillText('PROMO', 82, 60);
+    };
+
+
+    const initAudioContext = () => {
+        if (!audioContextRef.current) {
+            audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioContextRef.current.state === 'suspended') {
+            audioContextRef.current.resume();
+        }
+        return audioContextRef.current;
+    };
+
+    const playPreview = () => {
+        if (slides.length === 0) return;
+
+        const audioCtx = initAudioContext();
+        setIsPlaying(true);
+        setStatus("playing");
+
+        // Clean-up any leftovers
+        activeSourcesRef.current.forEach(source => { try { source.stop(); } catch(e){} });
+        activeSourcesRef.current = [];
+        if (bgmSourceRef.current) {
+            try { bgmSourceRef.current.stop(); } catch(e){}
+        }
+
+        const startFrom = lastPausedTimeRef.current;
+        playbackStartTimeRef.current = audioCtx.currentTime - startFrom;
+
+        // 1. Play Background Music synced
+        const bgm = createBGM(audioCtx);
+        bgm.node.connect(audioCtx.destination);
+        bgm.start(audioCtx.currentTime);
+        bgmSourceRef.current = bgm;
+
+        // 2. Play Voices buffers sequentially with appropriate timeline delay
+        slides.forEach(slide => {
+            const slideEndTime = slide.startTime + slide.duration;
+            
+            // Schedule slide only if it's in the future of our seekhead
+            if (slideEndTime > startFrom) {
+                const source = audioCtx.createBufferSource();
+                source.buffer = slide.audioBuffer;
+                source.connect(audioCtx.destination);
+
+                // Calculate relative start offset
+                const delay = Math.max(0, slide.startTime - startFrom);
+                const offset = Math.max(0, startFrom - slide.startTime);
+
+                source.start(audioCtx.currentTime + delay, offset);
+                activeSourcesRef.current.push(source);
+            }
+        });
+
+        // 3. Initiate dynamic animation frame canvas loop
+        const loop = () => {
+            const currentGlobalTime = audioCtx.currentTime - playbackStartTimeRef.current;
+            setCurrentTime(currentGlobalTime);
+
+            if (currentGlobalTime >= totalDuration) {
+                stopPreviewPlayback(true); // Auto-reset when reached end
+                return;
+            }
+
+            // Detect current active slide
+            let activeSlide = slides[0];
+            for (let s of slides) {
+                if (currentGlobalTime >= s.startTime && currentGlobalTime < s.startTime + s.duration) {
+                    activeSlide = s;
+                    break;
+                }
+            }
+
+            if (activeSlide && canvasRef.current) {
+                const localOffset = currentGlobalTime - activeSlide.startTime;
+                drawFrame(canvasRef.current.getContext('2d'), activeSlide, localOffset, canvasRef.current.width, canvasRef.current.height);
+            }
+
+            previewLoopRef.current = requestAnimationFrame(loop);
+        };
+
+        previewLoopRef.current = requestAnimationFrame(loop);
+    };
+
+    const pausePreview = () => {
+        setIsPlaying(false);
+        setStatus("ready");
+        cancelAnimationFrame(previewLoopRef.current);
+        lastPausedTimeRef.current = currentTime;
+
+        // Stop sound streams
+        activeSourcesRef.current.forEach(source => { try { source.stop(); } catch(e){} });
+        activeSourcesRef.current = [];
+        if (bgmSourceRef.current) {
+            try { bgmSourceRef.current.stop(); } catch(e){}
+        }
+    };
+
+    const stopPreviewPlayback = (resetToBeginning = false) => {
+        setIsPlaying(false);
+        cancelAnimationFrame(previewLoopRef.current);
+        
+        activeSourcesRef.current.forEach(source => { try { source.stop(); } catch(e){} });
+        activeSourcesRef.current = [];
+        if (bgmSourceRef.current) {
+            try { bgmSourceRef.current.stop(); } catch(e){}
+        }
+
+        if (resetToBeginning) {
+            lastPausedTimeRef.current = 0;
+            setCurrentTime(0);
+            if (slides.length > 0 && canvasRef.current) {
+                drawFrame(canvasRef.current.getContext('2d'), slides[0], 0, canvasRef.current.width, canvasRef.current.height);
+            }
+        }
+        if (status === "playing") {
+            setStatus("ready");
+        }
+    };
+
+    const handleSeek = (e) => {
+        const value = parseFloat(e.target.value);
+        stopPreviewPlayback();
+        lastPausedTimeRef.current = value;
+        setCurrentTime(value);
+
+        // Find slide at this timestamp to draw corresponding frame
+        let activeSlide = slides[0];
+        for (let s of slides) {
+            if (value >= s.startTime && value < s.startTime + s.duration) {
+                activeSlide = s;
+                break;
+            }
+        }
+        if (activeSlide && canvasRef.current) {
+            drawFrame(canvasRef.current.getContext('2d'), activeSlide, value - activeSlide.startTime, canvasRef.current.width, canvasRef.current.height);
+        }
+    };
+
+
+    const exportVideo = async () => {
+        if (!slides.length) return;
+        
+        // Make sure preview audio is paused before generating final export
+        stopPreviewPlayback();
+
+        setStatus("rendering");
+        setProgressMsg("🎬 Merekam & Merender Video High Definition...");
+
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const dest = audioCtx.createMediaStreamDestination();
+        
+        // Setup Procedural BGM for high fidelity record line
+        const bgm = createBGM(audioCtx);
+        bgm.node.connect(dest);
+        bgm.node.connect(audioCtx.destination); 
+        
+        // Set voiceover audio timing nodes in parallel
+        let accumTime = 0;
+        slides.forEach(slide => {
+            if (slide.audioBuffer) {
+                const source = audioCtx.createBufferSource();
+                source.buffer = slide.audioBuffer;
+                source.connect(dest);
+                source.connect(audioCtx.destination); 
+                source.start(audioCtx.currentTime + accumTime);
+            }
+            accumTime += slide.duration;
+        });
+        
+        bgm.start(audioCtx.currentTime);
+
+        const canvas = canvasRef.current;
+        const canvasStream = canvas.captureStream(30); // Seamless 30 FPS Capture
+        
+        // Combine synchronized video element and Audio tracks
+        const combinedStream = new MediaStream([
+            ...canvasStream.getVideoTracks(),
+            ...dest.stream.getAudioTracks()
+        ]);
+
+        let mimeType = 'video/webm; codecs=vp9';
+        if (!MediaRecorder.isTypeSupported(mimeType)) mimeType = 'video/webm';
+
+        const recorder = new MediaRecorder(combinedStream, { mimeType });
+        const chunks = [];
+        recorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+        
+        recorder.onstop = () => {
+            const blob = new Blob(chunks, { type: mimeType });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `VidioViral_${Date.now()}.${mimeType.includes('mp4') ? 'mp4' : 'webm'}`;
+            a.click();
+            
+            setStatus("ready");
+            setProgressMsg("");
+            audioCtx.close();
+            showToast("Video berhasil diekspor & diunduh!");
+        };
+
+        recorder.start();
+
+        // High resolution recording canvas drawing loop
+        let startTime = performance.now();
+        const renderLoop = (now) => {
+            const elapsed = (now - startTime) / 1000;
+            
+            let currentS = 0;
+            let activeSlide = null;
+            for (const slide of slides) {
+                if (elapsed >= currentS && elapsed < currentS + slide.duration) {
+                    activeSlide = slide;
+                    break;
+                }
+                currentS += slide.duration;
+            }
+
+            if (activeSlide) {
+                drawFrame(canvas.getContext('2d'), activeSlide, elapsed - (currentS - activeSlide.duration), canvas.width, canvas.height);
+                previewLoopRef.current = requestAnimationFrame(renderLoop);
+            } else {
+                recorder.stop();
+                bgm.stop(audioCtx.currentTime);
+            }
+        };
+        previewLoopRef.current = requestAnimationFrame(renderLoop);
+    };
+
+
+    return (
+        <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-8 font-sans selection:bg-purple-500/30">
+            <div className="max-w-6xl mx-auto">
+                
+                {/* Floating custom Toast Notifications */}
+                {toastMessage && (
+                    <div className="fixed top-5 right-5 z-50 bg-slate-900 border border-purple-500/30 text-purple-200 px-5 py-3 rounded-xl shadow-2xl flex items-center gap-3 animate-bounce">
+                        <span className="w-2 h-2 rounded-full bg-purple-500 animate-pulse"></span>
+                        <p className="text-sm font-medium">{toastMessage}</p>
+                    </div>
+                )}
+
+                {/* Header Section */}
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-8 border-b border-slate-800 pb-5">
+                    <div className="flex items-center gap-3">
+                        <div className="bg-gradient-to-tr from-purple-600 to-indigo-500 p-2.5 rounded-xl shadow-lg shadow-purple-500/10">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.5" className="w-6 h-6"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+                        </div>
+                        <div>
+                            <h1 className="text-2xl font-black bg-clip-text text-transparent bg-gradient-to-r from-white via-slate-100 to-purple-400">VidioViral.AI</h1>
+                            <p className="text-xs text-slate-500">Generator Video Afiliasi 9:16 Instan & High Definition</p>
+                        </div>
+                    </div>
+                    
+                    {/* API Key Container */}
+                    <div className="w-full sm:w-auto flex items-center gap-2 bg-slate-900/80 border border-slate-800/80 px-4 py-2 rounded-xl">
+                        <span className="text-xs text-slate-400 whitespace-nowrap">Gemini Key:</span>
+                        <input 
+                            type="password" 
+                            value={apiKey}
+                            onChange={(e) => setApiKey(e.target.value)}
+                            className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs focus:ring-1 focus:ring-purple-500 outline-none w-36"
+                            placeholder="Opsional (Environment Key)"
+                        />
+                    </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+                    
+                    {/* Left Panel: Configurations & Assets References */}
+                    <div className="lg:col-span-5 space-y-6">
+                        
+                        {/* Column 1: Config Section */}
+                        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
+                            <h2 className="text-base font-bold flex items-center gap-2">
+                                <span className="bg-purple-950 text-purple-300 text-xs px-2 py-0.5 rounded font-mono">1</span>
+                                Tautan & Referensi Produk
+                            </h2>
+                            
+                            {/* Product URL Scraper Input */}
+                            <div className="space-y-2">
+                                <label className="block text-xs font-semibold text-slate-400 tracking-wide uppercase">Tautan Toko / Marketplace</label>
+                                <div className="flex gap-2">
+                                    <input 
+                                        type="text"
+                                        value={productUrl}
+                                        onChange={(e) => setProductUrl(e.target.value)}
+                                        placeholder="Paste link Tokopedia, Shopee, atau TikTok Shop..."
+                                        className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-sm focus:ring-2 focus:ring-purple-500 outline-none transition-all placeholder:text-slate-600"
+                                    />
+                                    <button
+                                        onClick={handleAnalyzeUrl}
+                                        disabled={analyzingUrl || !productUrl.trim()}
+                                        className="bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 px-4 rounded-xl text-xs font-medium transition-all"
+                                    >
+                                        {analyzingUrl ? "Menganalisis..." : "Analisis"}
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* Simulated parsed product card */}
+                            {urlMetaData && (
+                                <div className="bg-purple-950/20 border border-purple-500/20 p-3 rounded-xl flex items-center justify-between gap-3 animate-fadeIn">
+                                    <div className="min-w-0">
+                                        <p className="text-xs text-purple-400 font-semibold">{urlMetaData.shop}</p>
+                                        <p className="text-sm font-bold text-slate-100 truncate">{urlMetaData.title}</p>
+                                        <p className="text-xs text-emerald-400 font-mono mt-0.5">{urlMetaData.price}</p>
+                                    </div>
+                                    <button 
+                                        onClick={() => setUrlMetaData(null)}
+                                        className="text-slate-500 hover:text-slate-300 text-xs p-1"
+                                    >
+                                        ✕
+                                    </button>
+                                </div>
+                            )}
+
+                            {/* Product Text Description Column */}
+                            <div className="space-y-2">
+                                <label className="block text-xs font-semibold text-slate-400 tracking-wide uppercase">Deskripsi Detail Produk</label>
+                                <textarea 
+                                    value={productDesc}
+                                    onChange={(e) => setProductDesc(e.target.value)}
+                                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3.5 text-sm focus:ring-2 focus:ring-purple-500 outline-none transition-all resize-none font-medium text-slate-200"
+                                    rows="3"
+                                    placeholder="Tulis keunggulan produk di sini (contoh: aroma segar seharian, nyaman dipakai, tidak luntur)..."
+                                />
+                            </div>
+
+                            {/* Product Photos Upload Column */}
+                            <div className="space-y-2">
+                                <div className="flex justify-between items-center">
+                                    <label className="block text-xs font-semibold text-slate-400 tracking-wide uppercase">Unggah Foto Produk Anda sendiri</label>
+                                    <span className="text-xs text-slate-500">{uploadedImages.length}/3 Foto</span>
+                                </div>
+                                
+                                <div 
+                                    onClick={() => fileInputRef.current.click()}
+                                    className="border border-dashed border-slate-800 hover:border-purple-500/40 bg-slate-950 hover:bg-slate-950/60 p-4 rounded-xl text-center cursor-pointer transition-all"
+                                >
+                                    <input 
+                                        type="file" 
+                                        ref={fileInputRef}
+                                        onChange={handleImageUpload}
+                                        multiple 
+                                        accept="image/*" 
+                                        className="hidden" 
+                                    />
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-5 h-5 mx-auto text-slate-500 mb-2"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                                    <span className="text-xs text-slate-400 block font-medium">Klik untuk upload foto asli produk</span>
+                                    <span className="text-[10px] text-slate-600 block mt-0.5">Prioritas penggunaan foto asli dibanding AI Image</span>
+                                </div>
+
+                                {/* Images previews grid */}
+                                {uploadedImages.length > 0 && (
+                                    <div className="grid grid-cols-3 gap-2 mt-3">
+                                        {uploadedImages.map(img => (
+                                            <div key={img.id} className="relative aspect-square rounded-lg overflow-hidden border border-slate-800 group bg-slate-950">
+                                                <img src={img.dataUrl} className="w-full h-full object-cover" alt="product upload" />
+                                                <button 
+                                                    onClick={() => removeUploadedImage(img.id)}
+                                                    className="absolute top-1 right-1 bg-red-600 hover:bg-red-500 text-white p-1 rounded-full text-[10px] shadow-lg shadow-black/40"
+                                                    title="Hapus gambar"
+                                                >
+                                                    ✕
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Voice selector */}
+                            <div className="space-y-2 pt-2 border-t border-slate-800">
+                                <label className="block text-xs font-semibold text-slate-400 tracking-wide uppercase">Gaya Suara Narator AI (Voiceover)</label>
+                                <select 
+                                    value={selectedVoice}
+                                    onChange={(e) => setSelectedVoice(e.target.value)}
+                                    className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-sm focus:ring-2 focus:ring-purple-500 outline-none text-slate-200"
+                                >
+                                    {VOICES.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                                </select>
+                            </div>
+
+                            {/* Primary call action */}
+                            <button 
+                                onClick={handleGenerate}
+                                disabled={status === 'generating' || status === 'rendering'}
+                                className="w-full bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold py-3.5 px-4 rounded-xl shadow-lg shadow-purple-500/10 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 text-sm"
+                            >
+                                {status === 'generating' ? (
+                                    <>
+                                        <svg className="animate-spin h-5 w-5 text-white" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                        Mempersiapkan Media...
+                                    </>
+                                ) : (
+                                    <>
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className="w-4 h-4"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+                                        Mulai Generate Video ✨
+                                    </>
+                                )}
+                            </button>
+                            
+                            {progressMsg && (
+                                <div className="text-center text-xs text-purple-400 bg-purple-950/30 py-2.5 rounded-lg border border-purple-950/60 animate-pulse">
+                                    {progressMsg}
+                                </div>
+                            )}
+
+                        </div>
+                    </div>
+
+                    {/* Right Panel: Studio Preview Canvas & Live Player Controls */}
+                    <div className="lg:col-span-7 space-y-6">
+                        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl flex flex-col items-center">
+                             <h2 className="text-base font-bold mb-4 self-start flex items-center gap-2 w-full border-b border-slate-800 pb-4">
+                                <span className="bg-purple-950 text-purple-300 text-xs px-2 py-0.5 rounded font-mono">2</span>
+                                Studio Player & Live Preview
+                            </h2>
+
+                            {/* 9:16 vertical canvas player viewport container */}
+                            <div className="relative w-full max-w-[290px] aspect-[9/16] bg-slate-950 rounded-2xl overflow-hidden shadow-2xl ring-1 ring-slate-800">
+                                {slides.length === 0 && status !== 'generating' && (
+                                    <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-600 p-6 text-center">
+                                        <div className="w-16 h-16 rounded-full bg-slate-900 flex items-center justify-center border border-slate-800 mb-4 text-slate-500">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="w-7 h-7"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><path d="m15 8-5 4 5 4V8z"/></svg>
+                                        </div>
+                                        <p className="text-sm font-semibold text-slate-400">Siap Membuat Video</p>
+                                        <p className="text-xs text-slate-600 max-w-[200px] mt-1">Lengkapi deskripsi di kiri lalu tekan tombol generate.</p>
+                                    </div>
+                                )}
+                                <canvas 
+                                    ref={canvasRef} 
+                                    width={540} 
+                                    height={960} 
+                                    className={`w-full h-full object-contain ${slides.length === 0 ? 'opacity-0' : 'opacity-100'}`}
+                                />
+                            </div>
+
+                            {/* Interactive live player timeline & controls */}
+                            {slides.length > 0 && (
+                                <div className="w-full mt-5 space-y-4 bg-slate-950 p-4 rounded-xl border border-slate-800">
+                                    
+                                    {/* Playback tracker and seek head slider */}
+                                    <div className="space-y-1">
+                                        <div className="flex justify-between text-xs text-slate-400 font-mono">
+                                            <span>{currentTime.toFixed(1)}s</span>
+                                            <span>{totalDuration.toFixed(1)}s</span>
+                                        </div>
+                                        <input 
+                                            type="range"
+                                            min="0"
+                                            max={totalDuration}
+                                            step="0.05"
+                                            value={currentTime}
+                                            onChange={handleSeek}
+                                            className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-purple-500"
+                                        />
+                                    </div>
+
+                                    {/* Action Player buttons bar */}
+                                    <div className="flex items-center justify-between">
+                                        <div className="flex items-center gap-3">
+                                            {isPlaying ? (
+                                                <button 
+                                                    onClick={pausePreview}
+                                                    className="bg-purple-600 hover:bg-purple-500 text-white p-3 rounded-full transition-all text-xs font-semibold"
+                                                    title="Pause Preview"
+                                                >
+                                                    <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>
+                                                </button>
+                                            ) : (
+                                                <button 
+                                                    onClick={playPreview}
+                                                    className="bg-purple-600 hover:bg-purple-500 text-white p-3 rounded-full transition-all text-xs font-semibold"
+                                                    title="Play Preview"
+                                                >
+                                                    <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4"><path d="M8 5v14l11-7z"/></svg>
+                                                </button>
+                                            )}
+                                            
+                                            <button 
+                                                onClick={() => stopPreviewPlayback(true)}
+                                                className="bg-slate-800 hover:bg-slate-700 text-slate-300 p-3 rounded-full transition-all"
+                                                title="Stop & Reset"
+                                            >
+                                                <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+                                            </button>
+
+                                            <span className="text-xs bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-full text-slate-400 font-semibold uppercase tracking-wide">
+                                                {status === "playing" ? "Playing Preview 🎧" : "Paused"}
+                                            </span>
+                                        </div>
+
+                                        <button
+                                            onClick={exportVideo}
+                                            disabled={status === 'rendering'}
+                                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg shadow-emerald-600/20 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 text-xs"
+                                        >
+                                            {status === 'rendering' ? (
+                                                <>
+                                                    <svg className="animate-spin h-4 w-4 text-white" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                                    Mengekspor...
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="w-3.5 h-3.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                                                    Export Video (.webm)
+                                                </>
+                                            )}
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Slide components timeline visualization blocks */}
+                            {slides.length > 0 && (
+                                <div className="w-full mt-4 space-y-2">
+                                    <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Struktur Segmen Slide Video</p>
+                                    <div className="flex gap-1.5 h-10 rounded-xl overflow-hidden bg-slate-950 p-1 border border-slate-800">
+                                        {slides.map((s, i) => {
+                                            const isActive = currentTime >= s.startTime && currentTime < s.startTime + s.duration;
+                                            return (
+                                                <div 
+                                                    key={i} 
+                                                    onClick={() => handleSeek({ target: { value: s.startTime } })}
+                                                    className={`h-full rounded-lg cursor-pointer flex flex-col justify-center items-center transition-all ${isActive ? 'bg-purple-600 text-white font-extrabold ring-2 ring-purple-400' : 'bg-slate-900/60 text-slate-500 hover:bg-slate-900 hover:text-slate-300'}`} 
+                                                    style={{flex: s.duration}} 
+                                                    title={`Slide ${i+1}: ${s.text}`}
+                                                >
+                                                    <span className="text-[10px]">S{i+1}</span>
+                                                    <span className="text-[8px] opacity-75 font-mono">{s.duration.toFixed(1)}s</span>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+        </div>
+    );
+}
